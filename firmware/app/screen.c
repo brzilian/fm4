@@ -69,9 +69,13 @@ typedef struct {
 static item items[MAX_ITEMS];
 static unsigned nitems;
 static uint32_t band_hash[BANDS], shown_hash[BANDS];
-static uint16_t band_px[FM1_SCREEN_WIDTH * BAND];
-static unsigned flush_band, band_busy;
-
+static uint8_t item_y0[MAX_ITEMS], item_y1[MAX_ITEMS];   /* rows an item covers, [y0, y1) */
+/* Two band buffers: one is rendered while the other is on its way over DMA. */
+static uint16_t band_buf[2][FM1_SCREEN_WIDTH * BAND] __attribute__((aligned(4)));
+static unsigned band_cur;                /* buffer to render into next */
+static int band_ready = -1;              /* band rendered into band_buf[band_cur], not yet sent */
+static uint32_t frame_dirty;             /* bands of the current frame still to send */
+#define FLUSH_BUDGET_MS 6U               /* screen work per control poll */
 static void dl_reset(void) { nitems = 0; }
 static item *dl_add(unsigned op, unsigned x, unsigned y, unsigned w, unsigned h, uint16_t fg, uint16_t bg)
 {
@@ -100,24 +104,30 @@ static uint32_t hash_item(uint32_t h, const item *it)
     for (unsigned i = 0; i < sizeof *it; ++i) h = (h ^ p[i]) * 16777619U;
     return h;
 }
-static int item_in_band(const item *it, unsigned top)
+/* Rows an item touches, as [y0, y1), clipped to the screen. */
+static void item_rows(const item *it, unsigned *y0, unsigned *y1)
 {
-    unsigned y0 = it->y, y1 = it->op == OP_LINE ? it->h : it->y + it->h;
-    if (it->op == OP_LINE && y1 < y0) { unsigned t = y0; y0 = y1; y1 = t; }
-    if (it->op == OP_LINE) ++y1;
-    return y0 < top + BAND && y1 > top;
+    unsigned a = it->y, b = it->op == OP_LINE ? it->h : it->y + it->h;
+    if (it->op == OP_LINE) { if (b < a) { unsigned t = a; a = b; b = t; } ++b; }
+    if (b > FM1_SCREEN_HEIGHT) b = FM1_SCREEN_HEIGHT;
+    *y0 = a; *y1 = b;
 }
+/* Hash each item once and fold it into every band it touches; the bands
+ * whose hash differs from what the LCD shows make up the frame to send. */
 static void band_hashes(void)
 {
-    for (unsigned b = 0; b < BANDS; ++b) {
-        uint32_t h = 2166136261U;
-        for (unsigned i = 0; i < nitems; ++i) if (item_in_band(&items[i], b * BAND)) h = hash_item(h, &items[i]);
-        band_hash[b] = h;
+    for (unsigned b = 0; b < BANDS; ++b) band_hash[b] = 2166136261U;
+    for (unsigned i = 0; i < nitems; ++i) {
+        unsigned y0, y1; item_rows(&items[i], &y0, &y1);
+        item_y0[i] = (uint8_t)y0; item_y1[i] = (uint8_t)(y1 > 255 ? 255 : y1);
+        if (y1 <= y0) continue;
+        uint32_t h = hash_item(2166136261U, &items[i]);
+        for (unsigned b = y0 / BAND; b <= (y1 - 1) / BAND && b < BANDS; ++b)
+            band_hash[b] = (band_hash[b] ^ h) * 16777619U;
     }
-}
-static void px(unsigned x, unsigned y, unsigned top, uint16_t c)
-{
-    if (x < FM1_SCREEN_WIDTH && y >= top && y < top + BAND) band_px[(y - top) * FM1_SCREEN_WIDTH + x] = c;
+    frame_dirty = 0;
+    for (unsigned b = 0; b < BANDS; ++b) if (band_hash[b] != shown_hash[b]) frame_dirty |= 1U << b;
+    band_ready = -1;
 }
 static const uint8_t *glyph(char ch)
 {
@@ -128,27 +138,47 @@ static const uint8_t *glyph(char ch)
         if ((uint8_t)ch == punctuation[i][0]) return punctuation[i] + 1;
     return 0;
 }
-static void render_band(unsigned top)
+/* Solid rectangle clipped to the band: row spans, no per-pixel checks. */
+static void span_fill(uint16_t *buf, unsigned top, unsigned x, unsigned y, unsigned w, unsigned h, uint16_t c)
 {
-    for (unsigned i = 0; i < FM1_SCREEN_WIDTH * BAND; ++i) band_px[i] = BACK;
+    unsigned y0 = y > top ? y : top, y1 = y + h < top + BAND ? y + h : top + BAND;
+    unsigned x1 = x + w < FM1_SCREEN_WIDTH ? x + w : FM1_SCREEN_WIDTH;
+    if (x >= x1 || y0 >= y1) return;
+    for (unsigned yy = y0; yy < y1; ++yy) {
+        uint16_t *p = buf + (yy - top) * FM1_SCREEN_WIDTH + x, *e = buf + (yy - top) * FM1_SCREEN_WIDTH + x1;
+        while (p < e) *p++ = c;
+    }
+}
+static void render_band(unsigned top, uint16_t *buf)
+{
+    uint32_t back2 = (uint32_t)BACK | ((uint32_t)BACK << 16), *w32 = (uint32_t *)buf;
+    for (unsigned i = 0; i < FM1_SCREEN_WIDTH * BAND / 2; ++i) w32[i] = back2;
     for (unsigned n = 0; n < nitems; ++n) {
+        if (item_y0[n] >= top + BAND || item_y1[n] <= top) continue;
         const item *it = &items[n];
-        if (!item_in_band(it, top)) continue;
         switch (it->op) {
         case OP_FILL:
-            for (unsigned y = it->y; y < (unsigned)it->y + it->h; ++y)
-                for (unsigned x = it->x; x < (unsigned)it->x + it->w; ++x) px(x, y, top, it->fg);
+            span_fill(buf, top, it->x, it->y, it->w, it->h, it->fg);
             break;
         case OP_FRAME:
-            for (unsigned x = it->x; x < (unsigned)it->x + it->w; ++x) { px(x, it->y, top, it->fg); px(x, it->y + it->h - 1, top, it->fg); }
-            for (unsigned y = it->y; y < (unsigned)it->y + it->h; ++y) { px(it->x, y, top, it->fg); px(it->x + it->w - 1, y, top, it->fg); }
+            if (!it->w || !it->h) break;
+            span_fill(buf, top, it->x, it->y, it->w, 1, it->fg);
+            span_fill(buf, top, it->x, it->y + it->h - 1, it->w, 1, it->fg);
+            span_fill(buf, top, it->x, it->y, 1, it->h, it->fg);
+            span_fill(buf, top, it->x + it->w - 1, it->y, 1, it->h, it->fg);
             break;
         case OP_LINE: {
             int x0 = it->x, y0 = it->y, x1 = it->w, y1 = it->h;
+            if (x0 == x1 || y0 == y1) {            /* straight: one span */
+                unsigned lx = (unsigned)(x0 < x1 ? x0 : x1), ly = (unsigned)(y0 < y1 ? y0 : y1);
+                span_fill(buf, top, lx, ly, (unsigned)(x0 > x1 ? x0 - x1 : x1 - x0) + 1, (unsigned)(y0 > y1 ? y0 - y1 : y1 - y0) + 1, it->fg);
+                break;
+            }
             int dx = x1 > x0 ? x1 - x0 : x0 - x1, dy = y1 > y0 ? y0 - y1 : y1 - y0;
             int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx + dy;
             for (;;) {
-                px((unsigned)x0, (unsigned)y0, top, it->fg);
+                if ((unsigned)x0 < FM1_SCREEN_WIDTH && (unsigned)y0 >= top && (unsigned)y0 < top + BAND)
+                    buf[((unsigned)y0 - top) * FM1_SCREEN_WIDTH + (unsigned)x0] = it->fg;
                 if (x0 == x1 && y0 == y1) break;
                 int e2 = 2 * err;
                 if (e2 >= dy) { err += dy; x0 += sx; }
@@ -157,45 +187,62 @@ static void render_band(unsigned top)
             break;
         }
         case OP_TEXT: {
-            unsigned x = it->x, sc = it->scale;
-            for (const char *c = it->s; *c; ++c, x += 6 * sc) {
+            unsigned sc = it->scale ? it->scale : 1, x = it->x;
+            /* glyph rows that land in this band */
+            unsigned r0 = it->y >= top ? 0 : (top - it->y) / sc, r1 = (top + BAND - it->y + sc - 1) / sc;
+            if (r1 > 7) r1 = 7;
+            for (const char *c = it->s; *c && x < FM1_SCREEN_WIDTH; ++c, x += 6 * sc) {
                 const uint8_t *g = glyph(*c);
                 if (!g) continue;
-                for (unsigned col = 0; col < 5; ++col)
-                    for (unsigned row = 0; row < 7; ++row)
-                        if (g[col] & (1U << row))
-                            for (unsigned yy = 0; yy < sc; ++yy)
-                                for (unsigned xx = 0; xx < sc; ++xx)
-                                    px(x + col * sc + xx, it->y + row * sc + yy, top, it->fg);
+                for (unsigned row = r0; row < r1; ++row) {
+                    unsigned yy = it->y + row * sc;
+                    for (unsigned col = 0; col < 5; ++col) {
+                        if (!(g[col] & (1U << row))) continue;
+                        unsigned run = 1;           /* merge set columns into one span */
+                        while (col + run < 5 && (g[col + run] & (1U << row))) ++run;
+                        span_fill(buf, top, x + col * sc, yy, run * sc, sc, it->fg);
+                        col += run - 1;
+                    }
+                }
             }
             break;
         }
         }
     }
 }
-/* Send changed bands over DMA, bounded work per control poll. */
+/* Send the current frame's changed bands, top to bottom, for at most
+ * FLUSH_BUDGET_MS per control poll. The next band renders while the
+ * previous one is on its way over DMA. draw() is held off until the frame
+ * is complete, so the LCD never mixes bands from two frames. */
 static void flush(void)
 {
-    for (unsigned work = 0; work < BANDS; ++work) {
-        if (band_busy) {
-            int r = fm1_screen_pending();
-            if (r > 0) return;
-            band_busy = 0;
+    uint32_t t0 = fm1_millis();
+    while (frame_dirty) {
+        if (band_ready < 0) {
+            unsigned b = 0; while (!(frame_dirty & (1U << b))) ++b;
+            render_band(b * BAND, band_buf[band_cur]);
+            band_ready = (int)b;
         }
-        unsigned b = flush_band;
-        flush_band = (flush_band + 1) % BANDS;
-        if (band_hash[b] == shown_hash[b]) continue;
-        render_band(b * BAND);
-        if (fm1_screen_submit(0, b * BAND, FM1_SCREEN_WIDTH, BAND, band_px, FM1_SCREEN_WIDTH * BAND) == 0) {
-            shown_hash[b] = band_hash[b];
-            band_busy = 1;
-        }
-        return;   /* one band per poll keeps the control loop responsive */
+        int r;
+        while ((r = fm1_screen_pending()) > 0)
+            if (fm1_millis() - t0 >= FLUSH_BUDGET_MS) return;     /* keep the rendered band for next poll */
+        unsigned b = (unsigned)band_ready;
+        r = fm1_screen_submit(0, b * BAND, FM1_SCREEN_WIDTH, BAND, band_buf[band_cur], FM1_SCREEN_WIDTH * BAND);
+        if (r > 0) continue;                                       /* busy after all: wait again */
+        if (r == 0) shown_hash[b] = band_hash[b];
+        else shown_hash[b] = ~band_hash[b];                        /* failed: send it with the next frame */
+        frame_dirty &= ~(1U << b);
+        band_ready = -1;
+        band_cur ^= 1U;                                            /* the other buffer is free now */
+        if (fm1_millis() - t0 >= FLUSH_BUDGET_MS) return;
     }
 }
 
 #ifdef FM1_HOST_TEST
 /* Host tests: expose the current display list (used for Figma export). */
+/* Host benchmark: rasterize every band of the current frame `reps` times. */
+void fm4_ui_bench(unsigned reps)
+{ for (unsigned r = 0; r < reps; ++r) for (unsigned b = 0; b < BANDS; ++b) render_band(b * BAND, band_buf[0]); }
 unsigned fm4_ui_items(const void **list, unsigned *item_size)
 { *list = items; *item_size = sizeof(item); return nitems; }
 #endif
@@ -261,6 +308,7 @@ static const param params[PG_COUNT][3][4] = {
 /* ---- UI state ------------------------------------------------------------ */
 static unsigned page, sub, op = 1, song_track, save_slot, save_cursor;
 static int octave, easy[3];
+static uint8_t want_draw;
 static uint32_t prev_buttons, prev_keys, frame_ms, notice_until, button_down_ms[14], led_phase;
 static const char *notice;
 static char notice_buf[24];
@@ -1077,7 +1125,9 @@ void groove_screen_control(void)
     if (n) { show(n); changed = 1; }
     fm4_core_tick(now);
     leds(c.keys);
-    if (changed || now - frame_ms >= 66U) { frame_ms = now; draw(); }
+    /* A new frame starts only when the last one is fully on the LCD. */
+    if (changed) want_draw = 1;
+    if (!frame_dirty && (want_draw || now - frame_ms >= 66U)) { frame_ms = now; want_draw = 0; draw(); }
     flush();
     keep_sdk_alive();
 }
