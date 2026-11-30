@@ -1,6 +1,6 @@
 {
-  "build_id": "f8fc0aa14848fca5b5cfc2df6712f161f426922e4b32af1d1549399f7e10e85b",
-  "family": "release",
   "release_version": "V14",
-  "profile": "dx7"
+  "profile": "dx7",
+  "family": "release",
+  "build_id": "6a7647f60ff055d6d3a4f98f7590d16a4daeef6ca2667a4855edfb4363fdc900"
 }
